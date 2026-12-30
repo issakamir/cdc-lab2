@@ -12,6 +12,7 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]                                             # e.g. "node-a"
 PEERS = {p.split(":")[0]: p for p in os.environ["PEERS"].split(",")}        # {"node-b": "node-b:8000", ...}
@@ -129,7 +130,33 @@ def show(message):
     shown[message["from"]] = shown.get(message["from"], 0) + 1
 
 
-HANDLERS = {"chat": on_chat}
+# --- Key-value store ---
+
+store = {}          # key -> list of versions {"value", "vc"}, all concurrent with each other
+write_count = {}    # key -> highest own counter this node has used for the key
+
+
+def put(key, value, context):
+    with lock:
+        count = max(context.get(NODE_ID, 0), write_count.get(key, 0)) + 1
+        write_count[key] = count
+        version = {"value": value, "vc": {**context, NODE_ID: count}}
+        add_version(key, version)
+        broadcast({"type": "kv", "key": key, "version": version})
+
+
+def on_kv(peer, message):
+    add_version(message["key"], message["version"])
+
+
+def add_version(key, new):
+    """Keep a version unless another one is after it (or is the same one)."""
+    versions = store.setdefault(key, [])
+    if not any(covers(old["vc"], new["vc"]) for old in versions):
+        store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv}
 
 
 # --- HTTP ---
@@ -161,13 +188,29 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_request_with(self.post)
 
+    def do_PUT(self):
+        self.handle_request_with(self.put)
+
     def get(self):
         if self.path == "/health":
             return 200, {"node": NODE_ID}
         if self.path == "/log":
             with lock:
                 return 200, {"messages": list(log)}
+        if self.path.startswith("/kv/"):
+            with lock:
+                return 200, {"versions": store.get(self.key(), [])}
         return 404, {"error": "not found"}
+
+    def put(self):
+        body = self.body()
+        if self.path.startswith("/kv/"):
+            put(self.key(), body["value"], body.get("context") or {})
+            return 200, {"ok": True}
+        return 404, {"error": "not found"}
+
+    def key(self):
+        return unquote(self.path.removeprefix("/kv/"))
 
     def post(self):
         body = self.body()

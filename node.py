@@ -138,6 +138,9 @@ write_count = {}    # key -> highest own counter this node has used for the key
 
 
 def put(key, value, context):
+    # Check before storing: a clock that cannot be compared would break this key on every node.
+    if not all(type(count) is int and count >= 0 for count in context.values()):
+        raise ValueError("context must map nodes to counters")
     with lock:
         count = max(context.get(NODE_ID, 0), write_count.get(key, 0)) + 1
         write_count[key] = count

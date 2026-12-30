@@ -76,17 +76,26 @@ def receive(peer, batch):
                 HANDLERS[message["type"]](peer, message)
 
 
+# --- Vector clocks: {"node-a": 2, "node-b": 1}, a missing node counts as 0 ---
+
+def merge(x, y):
+    """The maximum of every counter."""
+    return {n: max(x.get(n, 0), y.get(n, 0)) for n in x.keys() | y.keys()}
+
+
 # --- Chat ---
 
 log = []            # messages in the order this node showed them
 lamport = 0
+vc = {}             # vector clock of the chat: node -> number of events (sent or received messages)
 
 
 def say(text):
     global lamport
     with lock:
         lamport += 1
-        message = {"text": text, "from": NODE_ID, "lamport": lamport}
+        vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+        message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vc)}
         log.append(message)
         broadcast({"type": "chat", "message": message})
 
@@ -95,6 +104,8 @@ def on_chat(peer, message):
     global lamport
     message = message["message"]
     lamport = max(lamport, message["lamport"]) + 1
+    vc.update(merge(vc, message["vc"]))
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
     log.append(message)
 
 

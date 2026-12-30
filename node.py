@@ -9,6 +9,7 @@ import json
 import os
 import threading
 import time
+import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
@@ -156,7 +157,46 @@ def add_version(key, new):
         store[key] = [old for old in versions if not covers(new["vc"], old["vc"])] + [new]
 
 
-HANDLERS = {"chat": on_chat, "kv": on_kv}
+# --- Bank account and Chandy-Lamport snapshot ---
+# This works because money and markers use the same FIFO channel: money sent before the marker arrives before it.
+
+balance = 1000
+snapshots = {}      # id -> {"balance", "in_flight": {peer: [amounts]}, "open": peers whose marker has not arrived}
+
+
+def transfer(to, amount):
+    """Returns an error message, or None when the money has left."""
+    global balance
+    if to not in PEERS or type(amount) is not int or amount <= 0:
+        return "need a known peer and a positive whole amount"
+    with lock:
+        if amount > balance:
+            return "not enough money"
+        balance -= amount
+        send(to, {"type": "money", "amount": amount})
+
+
+def on_money(peer, message):
+    global balance
+    balance += message["amount"]
+    for snapshot in snapshots.values():
+        if peer in snapshot["open"]:            # sent before the peer recorded, received after we did
+            snapshot["in_flight"][peer].append(message["amount"])
+
+
+def start_snapshot(sid):
+    """Record the own balance and send a marker to everyone, with nothing in between. Call with the lock held."""
+    snapshots[sid] = {"balance": balance, "in_flight": {p: [] for p in PEERS}, "open": set(PEERS)}
+    broadcast({"type": "marker", "id": sid})
+
+
+def on_marker(peer, message):
+    if message["id"] not in snapshots:
+        start_snapshot(message["id"])
+    snapshots[message["id"]]["open"].discard(peer)
+
+
+HANDLERS = {"chat": on_chat, "kv": on_kv, "money": on_money, "marker": on_marker}
 
 
 # --- HTTP ---
@@ -197,6 +237,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 return 200, {"messages": list(log)}
+        if self.path == "/balance":
+            with lock:
+                return 200, {"balance": balance}
+        if self.path.startswith("/snapshot/"):
+            with lock:
+                snapshot = snapshots.get(self.path.removeprefix("/snapshot/"))
+                if snapshot is None:
+                    return 404, {"error": "unknown snapshot"}
+                return 200, {"done": not snapshot["open"], "balance": snapshot["balance"],
+                             "in_flight": {p: list(amounts) for p, amounts in snapshot["in_flight"].items()}}
         if self.path.startswith("/kv/"):
             with lock:
                 return 200, {"versions": store.get(self.key(), [])}
@@ -220,6 +270,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/say":
             say(body["text"])
             return 200, {"ok": True}
+        if self.path == "/transfer":
+            error = transfer(body["to"], body["amount"])
+            return (400, {"error": error}) if error else (200, {"ok": True})
+        if self.path == "/snapshot":
+            sid = uuid.uuid4().hex
+            with lock:
+                start_snapshot(sid)
+            return 200, {"id": sid}
         return 404, {"error": "not found"}
 
     def log_message(self, *args):

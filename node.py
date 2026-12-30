@@ -83,9 +83,16 @@ def merge(x, y):
     return {n: max(x.get(n, 0), y.get(n, 0)) for n in x.keys() | y.keys()}
 
 
+def covers(x, y):
+    """True if every counter in x is at least the one in y: x is equal to y or after it."""
+    return all(x.get(n, 0) >= count for n, count in y.items())
+
+
 # --- Chat ---
 
 log = []            # messages in the order this node showed them
+shown = {}          # node -> how many messages from it are in the log
+waiting = []        # (seen, message) that arrived before a message they depend on
 lamport = 0
 vc = {}             # vector clock of the chat: node -> number of events (sent or received messages)
 
@@ -96,17 +103,30 @@ def say(text):
         lamport += 1
         vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
         message = {"text": text, "from": NODE_ID, "lamport": lamport, "vc": dict(vc)}
-        log.append(message)
-        broadcast({"type": "chat", "message": message})
+        broadcast({"type": "chat", "message": message, "seen": dict(shown)})
+        show(message)
 
 
 def on_chat(peer, message):
+    """Show the message if we have everything its sender had, else keep it until we do."""
+    waiting.append((message["seen"], message["message"]))
+    while ready := next((w for w in waiting if covers(shown, w[0])), None):
+        waiting.remove(ready)
+        deliver(ready[1])
+
+
+def deliver(message):
+    """The receive event: only now, not on arrival, the clocks move."""
     global lamport
-    message = message["message"]
     lamport = max(lamport, message["lamport"]) + 1
     vc.update(merge(vc, message["vc"]))
     vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+    show(message)
+
+
+def show(message):
     log.append(message)
+    shown[message["from"]] = shown.get(message["from"], 0) + 1
 
 
 HANDLERS = {"chat": on_chat}
